@@ -1807,11 +1807,14 @@ function renderReporte(){
 // Sale de las compras cargadas en el sistema de Neoform (/api/compras), estén pagas o no:
 //  · Devengado = compras con fecha dentro del período (la fecha de la compra es el mes en que
 //    corresponde pagarla), por su total. Se compara contra los ingresos operativos del período.
-//  · Deudas    = compras con fecha hasta el "hasta" del filtro que siguen con saldo sin pagar.
+//  · Deudas    = compras con fecha hasta el "hasta" del filtro que siguen con saldo sin pagar; se ubican en el mes
+//                de su vencimiento (campo vencimiento de la API; si no lo trae, la fecha de la compra).
 // Las compras no operativas (devolución de préstamos) no son gasto devengado: se muestran aparte en deudas.
 const MESES_CORTOS=['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
 const etiquetaMes=am=>{ const [a,m]=am.split('-'); return `${MESES_CORTOS[+m-1]} ${a.slice(2)}`; };
 const rubroCompra=x=>x.k.det||x.k.sub||x.k.cat||'Sin rubro';
+// Fecha en que vence la deuda: la que trae la API (vencimiento); si una compra no la trae, vale la fecha de la compra.
+const venceCompra=x=>x.c.vencimiento||x.c.fecha;
 function renderNeoDevengado(emp){
   const cont=document.getElementById('sec-neo');
   if(emp && emp!=='NEO'){ cont.innerHTML=''; return; }
@@ -1856,7 +1859,9 @@ function renderNeoDevengado(emp){
   const pend=comprasNeo.filter(x=>x.c.fecha<=hasta && Math.abs(x.c.saldo)>0.5);
   const totPend=sumaPor(pend,x=>x.c.saldo);
   const anio=hasta.slice(0,4), ANT='ANT';
-  const colDe=x=>x.c.periodo<`${anio}-01`?ANT:x.c.periodo;
+  const colDe=x=>{ const p=venceCompra(x).slice(0,7); return p<`${anio}-01`?ANT:p; };
+  const hoy=hoyISO(), vencidas=pend.filter(x=>venceCompra(x)<hoy), sinVenc=pend.filter(x=>!x.c.vencimiento);
+  const totVencido=sumaPor(vencidas,x=>x.c.saldo);
   const cols=[...new Set(pend.map(colDe))].sort((a,b)=>a===ANT?-1:b===ANT?1:a.localeCompare(b));
   const filasM=new Map();
   pend.forEach(x=>{
@@ -1867,8 +1872,8 @@ function renderNeoDevengado(emp){
   const celda=v=>v?`<td>${formatARS(v)}</td>`:`<td class="z">—</td>`;
   const filasMat=[...filasM.values()].sort((a,b)=>(a.noop-b.noop)||(b.tot-a.tot)).map(f=>`<tr><td>${esc(bonito(f.rubro))}${f.noop?' <span class="pill noop">No operativo</span>':''}</td>${cols.map(c=>celda(f.m[c])).join('')}<td class="tt">${formatARS(f.tot)}</td></tr>`).join('');
   const totCol=c=>sumaPor(pend.filter(x=>colDe(x)===c),x=>x.c.saldo);
-  const filasPend=pend.slice().sort((a,b)=>a.c.fecha.localeCompare(b.c.fecha)).map(x=>`<tr>
-      <td>${formatFecha(x.c.fecha)}</td><td>${esc(x.c.proveedor)}</td><td>${esc(bonito(rubroCompra(x)))}</td>
+  const filasPend=pend.slice().sort((a,b)=>venceCompra(a).localeCompare(venceCompra(b))).map(x=>`<tr>
+      <td>${formatFecha(x.c.fecha)}</td><td class="${venceCompra(x)<hoy?'neg-txt':''}">${x.c.vencimiento?formatFecha(x.c.vencimiento):'—'}</td><td>${esc(x.c.proveedor)}</td><td>${esc(bonito(rubroCompra(x)))}</td>
       <td class="num">${formatARS(x.c.total)}</td><td class="num">${formatARS(x.c.pagado)}</td><td class="num neg-txt">${formatARS(x.c.saldo)}</td>
       <td class="small">${conceptoCorto(x.c.concepto,70)}</td></tr>`).join('');
   const htmlDeu=`
@@ -1876,17 +1881,18 @@ function renderNeoDevengado(emp){
       ${pend.length?`<button class="btn-xs" onclick="exportarDeudasNeoCSV()">⬇ Excel</button>`:''}</div>
     ${pend.length?`<div class="table-scroll" style="max-height:none"><table class="mtz"><thead><tr><th>Detalle</th>${cols.map(c=>`<th>${c===ANT?'Años anteriores':etiquetaMes(c)}</th>`).join('')}<th class="tt">Total</th></tr></thead>
       <tbody>${filasMat}<tr class="total-row"><td>Total por período</td>${cols.map(c=>`<td>${formatARS(totCol(c))}</td>`).join('')}<td class="tt">${formatARS(totPend)}</td></tr></tbody></table></div>
-      <div class="nota-lim">Cada columna es el mes de la fecha de la compra (el mes en que correspondía pagarla). Cuando se registra el pago en el sistema, la compra deja de figurar acá.</div>
+      <div class="nota-lim">Vencido a hoy: <b class="${totVencido>0.5?'neg-txt':''}">${formatARS(totVencido)}</b> (${vencidas.length} ${vencidas.length===1?'compra':'compras'}) · A vencer: <b>${formatARS(totPend-totVencido)}</b>.<br>Cada columna es el mes de vencimiento de la compra${sinVenc.length?`; ${sinVenc.length} ${sinVenc.length===1?'compra no trae vencimiento y se ubica':'compras no traen vencimiento y se ubican'} por la fecha de la compra`:''}. Cuando se registra el pago en el sistema, la compra deja de figurar acá.</div>
       <div class="block-title">Comprobantes pendientes <span class="n">${pend.length} compras</span></div>
-      <div class="table-scroll"><table class="pagos-tabla"><thead><tr><th>Fecha</th><th>Proveedor</th><th>Rubro</th><th class="num">Total</th><th class="num">Pagado</th><th class="num">Saldo</th><th>Concepto</th></tr></thead><tbody>${filasPend}</tbody></table></div>`
+      <div class="table-scroll"><table class="pagos-tabla"><thead><tr><th>Fecha</th><th>Vence</th><th>Proveedor</th><th>Rubro</th><th class="num">Total</th><th class="num">Pagado</th><th class="num">Saldo</th><th>Concepto</th></tr></thead><tbody>${filasPend}</tbody></table></div>`
       :`<div class="vacio-blk">No hay compras de Neoform con saldo pendiente a esa fecha.</div>`}`;
   cont.innerHTML=cab+htmlDev+htmlDeu;
 }
 function exportarDeudasNeoCSV(){
   const hasta=document.getElementById('flt-hasta').value||document.getElementById('flt-desde').value;
-  const pend=comprasNeo.filter(x=>x.c.fecha<=hasta && Math.abs(x.c.saldo)>0.5).sort((a,b)=>a.c.fecha.localeCompare(b.c.fecha));
+  const pend=comprasNeo.filter(x=>x.c.fecha<=hasta && Math.abs(x.c.saldo)>0.5).sort((a,b)=>venceCompra(a).localeCompare(venceCompra(b)));
   descargarCSV(pend,[
     {header:'Fecha',get:x=>formatFecha(x.c.fecha)},
+    {header:'Vencimiento',get:x=>x.c.vencimiento?formatFecha(x.c.vencimiento):''},
     {header:'Periodo',get:x=>x.c.periodo||''},
     {header:'Proveedor',get:x=>x.c.proveedor||''},
     {header:'Rubro',get:x=>x.c.rubro||''},
