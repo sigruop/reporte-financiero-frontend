@@ -308,6 +308,26 @@
     </div>
   </section>
 
+  <!-- Carga de la conciliación de tarjetas (solo visible con "Todas" o "Salud Integral") -->
+  <section id="conci-upload-section" style="margin:6px 0 4px;">
+    <div class="liq-card">
+      <div class="liq-head">
+        <div>
+          <div class="liq-tt">Conciliación de tarjetas (Salud Integral)</div>
+          <div class="liq-ss">Excel "Conciliacion_AAAA-MM". Es lo que realmente ingresó por tarjetas ese mes. Si subís un mes que ya está cargado, lo reemplaza.</div>
+        </div>
+        <div class="liq-ctl">
+          <input type="file" id="conci-archivo" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple hidden onchange="conciNombres()"/>
+          <label for="conci-archivo" class="btn-xs">Elegir Excel</label>
+          <span id="conci-nombres" class="liq-names">Ningún archivo</span>
+          <button class="btn" onclick="procesarConciliacionXLSX()">Procesar</button>
+          <span id="conci-upload-estado" style="font-size:13px;color:var(--muted);"></span>
+        </div>
+      </div>
+      <div id="conci-upload-detalle" class="liq-res" style="display:none"></div>
+    </div>
+  </section>
+
   <div id="vacio" class="vacio">Elegí el período y la empresa, y tocá <strong>Consultar</strong> para armar el reporte.</div>
 
   <div id="reporte" style="display:none">
@@ -317,6 +337,7 @@
     <div id="sec-noop"></div>
     <div id="sec-total"></div>
     <div id="sec-liq"></div>
+    <div id="sec-conci"></div>
     <div id="sec-neo"></div>
 
     <div id="sec-graf">
@@ -372,6 +393,7 @@ let ingExcl={n:0,monto:0};              // cobros que se descartan al cargar (re
 let ingOk=false, egOk=false, enLote=false;
 let ingClasBase=[], ingRango={desde:'',hasta:''}; // cobros del sistema ya clasificados y el rango con que se pidieron (ingClas = base + liquidaciones)
 let liqAll=[], liqBackend=null;         // liquidaciones de ACLISA cargadas; liqBackend: 'ok' | 'sin-modulo' | 'error' | null
+let conciAll=[], conciBackend=null;     // conciliaciones de tarjetas (Salud Integral), una por mes; conciBackend igual que liqBackend
 let comprasNeo=[], comprasOk=false;     // compras de Neoform (pagas o no): [{c, k}] — para Devengado y Deudas
 
 const hoyISO=()=>new Date().toISOString().slice(0,10);
@@ -772,9 +794,12 @@ function liqComoIngresos(desde,hasta){
       det:l.importeACobrar<0?'Saldo negativo: no se cobra':null,o:10}};
   });
 }
-// ingClas = cobros del sistema (ingClasBase) + liquidaciones de ACLISA del mismo período
+// ingClas = cobros del sistema (ingClasBase) + liquidaciones de ACLISA + tarjetas conciliadas del mismo período.
+// En los meses con conciliación de tarjetas, lo facturado con tarjeta en Salud Integral pasa a referencia (conciAplicar).
 function reconstruirIngClas(){
-  ingClas=ingOk?[...ingClasBase,...liqComoIngresos(ingRango.desde,ingRango.hasta)]:ingClasBase.slice();
+  if(!ingOk){ ingClas=ingClasBase.slice(); return; }
+  const {desde,hasta}=ingRango;
+  ingClas=[...conciAplicar(ingClasBase,conciAll,desde,hasta),...liqComoIngresos(desde,hasta),...conciComoIngresos(conciAll,desde,hasta)];
 }
 
 // Fechas con prefacturas de ACLISA (Neoform) que no tienen una liquidación cargada con fecha cercana (±3 días)
@@ -931,6 +956,327 @@ function renderLiquidaciones(emp){
       <div class="kpi-row"><span>Adelantos de ACLISA recibidos en el período</span><b>${formatARS(adelCob)}</b></div>
       <div class="kpi-row"><span>Adelantos descontados en las liquidaciones del período</span><b>${formatARS(-sumaPor(del,l=>liqResumen(l).adel))}</b></div>
     </div></div>`;
+}
+
+// ══════════════════════════════════════════════════════
+// CONCILIACIÓN DE TARJETAS (Salud Integral) — lo que realmente ingresó por tarjetas en cada mes
+// El informe "Conciliacion_AAAA-MM.xlsx" cruza los extractos de CABAL, Fiserv y Payway con el SIG. Facturar con
+// tarjeta en el SIG no quiere decir que la plata haya entrado ese mes, así que en los meses con conciliación el
+// ingreso por tarjetas sale de ahí (neto acreditado por tarjeta) y lo facturado con tarjeta queda como referencia.
+// Funciones puras (sin DOM): reciben las hojas del Excel como filas y devuelven la conciliación.
+// ══════════════════════════════════════════════════════
+// <<CONCI
+const CONCI_MESES=['ENERO','FEBRERO','MARZO','ABRIL','MAYO','JUNIO','JULIO','AGOSTO','SEPTIEMBRE','OCTUBRE','NOVIEMBRE','DICIEMBRE'];
+const CONCI_CAT='Cobros con tarjeta (conciliados)';
+const cNorm=s=>String(s==null?'':s).normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase().replace(/\s+/g,' ').trim();
+const cNum=v=>(typeof v==='number'&&isFinite(v))?v:null;
+const cR2=n=>Math.round(n*100)/100;
+const conciUltimoDia=p=>{ const [a,m]=p.split('-').map(Number); return `${p}-${String(new Date(Date.UTC(a,m,0)).getUTCDate()).padStart(2,'0')}`; };
+const conciNombreMes=p=>{ const [a,m]=p.split('-'); const n=CONCI_MESES[+m-1]; return `${n.charAt(0)+n.slice(1).toLowerCase()} ${a}`; };
+// Dos filas del Excel se llaman distinto de lo que se entiende en el reporte
+const conciNombreTarjeta=n=>/^COBROS QR/.test(cNorm(n))?'Cobros QR Fiserv (retenciones)':/^IMPUESTOS PAYWAY SIN VENTAS/.test(cNorm(n))?'Impuestos Payway sin ventas':String(n||'').trim();
+// Forma de pago del SIG que corresponde a una tarjeta ("Tarjeta Crédito", "Tarjeta de Débito", "Increase", "Debito Automático Tarjeta Crédito")
+const conciEsTarjeta=fp=>/TARJETA|INCREASE/.test(cNorm(fp));
+
+// hojas = { nombreDeHoja: [[celda,…],…] } → { conci, errores[], avisos[] }
+function parsearConciliacion(hojas,archivo){
+  const errores=[], avisos=[];
+  const nombres=Object.keys(hojas||{});
+  const buscar=re=>{ const k=nombres.find(n=>re.test(cNorm(n))); return k?hojas[k]:null; };
+  const h1=buscar(/INGRESOS DEL MES/), h3=buscar(/COMISIONES POR TARJETA/);
+  if(!h1||!h3) return {conci:null,errores:['No parece una conciliación de tarjetas: faltan las hojas "Ingresos del mes" y "Comisiones por tarjeta"'],avisos};
+
+  // ── Período: sale del título de las hojas (el nombre del archivo solo se usa para avisar si no coincide)
+  const perDe=t=>{ const m=cNorm(t).match(new RegExp('\\b('+CONCI_MESES.join('|')+')\\s+(\\d{4})\\b')); return m?`${m[2]}-${String(CONCI_MESES.indexOf(m[1])+1).padStart(2,'0')}`:null; };
+  const p1=perDe((h1[0]||[])[0]), p3=perDe((h3[0]||[])[0]);
+  const ma=String(archivo||'').match(/(\d{4})-(0[1-9]|1[0-2])/), pArch=ma?`${ma[1]}-${ma[2]}`:null;
+  const periodo=p1||p3||pArch;
+  if(!periodo) errores.push('No se pudo saber a qué mes corresponde (el título de la hoja 1 debería decir, por ejemplo, "NOVIEMBRE 2026")');
+  else{
+    if(p1&&p3&&p1!==p3) errores.push(`Las hojas dicen meses distintos (${conciNombreMes(p1)} y ${conciNombreMes(p3)})`);
+    if(pArch&&pArch!==periodo) avisos.push(`El nombre del archivo dice ${pArch}, pero el informe es de ${conciNombreMes(periodo)}: se usa ${conciNombreMes(periodo)}`);
+  }
+
+  // ── Hoja 1: resumen (antes de la sección A) y sección C (tarjetas sin extracto)
+  const iA=h1.findIndex(f=>/^A\. ACREDITACIONES/.test(cNorm((f||[])[0])));
+  const iC=h1.findIndex(f=>/^C\. COBRADO EN SIG CON TARJETAS/.test(cNorm((f||[])[0])));
+  const REGLAS=[['ventas',/^VENTAS QUE PAGARON/],['contracargos',/^CONTRACARGOS/],['comisiones',/^COMISIONES DE LAS TARJETAS/],['iva',/^IVA DE LAS COMISIONES/],
+    ['retenciones',/^RETENCIONES E IMPUESTOS/],['neto',/^NETO QUE ENTRO/],['enBanco',/^VISTO EN EL EXTRACTO/],['sinBanco',/^NO APARECE EN EL EXTRACTO/],
+    ['sigSinExtracto',/^COBRADAS EN SIG QUE NO ESTAN EN LOS EXTRACTOS/],['yaEntraron',/^YA HABIAN ENTRADO/],['entranSiguiente',/^ENTRAN EN /],['aRevisar',/^A REVISAR/],
+    ['sinExtractoTotal',/^COBRADO EN SIG CON TARJETA/]];
+  const primerNum=f=>{ for(let i=1;i<f.length;i++){ const n=cNum(f[i]); if(n!=null) return n; } return null; };
+  const resumen={};
+  h1.slice(0,iA>0?iA:40).forEach(f=>{
+    const l=cNorm((f||[])[0]); if(!l) return;
+    const r=REGLAS.find(([k,re])=>re.test(l)&&resumen[k]===undefined);
+    if(r){ const n=primerNum(f); if(n!=null) resumen[r[0]]=n; }
+  });
+  const sinExtracto=[];
+  if(iC>=0){
+    for(let i=iC+1;i<h1.length;i++){
+      const f=h1[i]||[], l=cNorm(f[0]);
+      if(!l||l==='TARJETA') continue;
+      if(l==='TOTAL'||/^PARA VERIFICARLAS/.test(l)) break;
+      const imp=cNum(f[2]); if(imp==null) continue;
+      sinExtracto.push({tarjeta:String(f[0]).trim(),facturas:cNum(f[1]),importe:cR2(imp)});
+    }
+  }
+  let totalA=null;
+  if(iA>=0){ for(let i=iA+1;i<h1.length;i++){ const f=h1[i]||[]; if(cNorm(f[3])==='TOTAL'){ totalA=cNum(f[4]); break; } } }
+
+  // ── Hoja 3: una fila por tarjeta (las columnas se buscan por el título, no por la posición)
+  const tarjetas=[]; let totalRow=null, ctrlMal=[];
+  const iH=h3.findIndex(f=>cNorm((f||[])[0])==='TARJETA' && (f||[]).some(c=>/NETO ACREDITADO/.test(cNorm(c))));
+  if(iH<0) errores.push('En la hoja "Comisiones por tarjeta" no se encontró la tabla (columnas Tarjeta … Neto acreditado)');
+  else{
+    const cab=h3[iH].map(cNorm), col=re=>cab.findIndex(c=>re.test(c));
+    const C={v:col(/^VENTAS COBRADAS/),c:col(/^CONTRACARGOS/),k:col(/^COMISION/),i:col(/^IVA DE LA COMISION/),r:col(/^RETENCIONES/),n:col(/^NETO ACREDITADO/),t:col(/^CONTROL/)};
+    const faltan=[['v','Ventas cobradas'],['n','Neto acreditado']].filter(([k])=>C[k]<0).map(x=>x[1]);
+    if(faltan.length) errores.push(`En la hoja "Comisiones por tarjeta" falta la columna ${faltan.join(' y ')}`);
+    else{
+      const val=(f,i)=>i>=0?cNum(f[i]):null, z=(f,i)=>val(f,i)||0;
+      for(let i=iH+1;i<h3.length;i++){
+        const f=h3[i]||[], l=cNorm(f[0]); if(!l) continue;
+        const fila={tarjeta:String(f[0]).trim(),ventas:z(f,C.v),contracargos:z(f,C.c),comision:z(f,C.k),iva:z(f,C.i),retenciones:z(f,C.r),neto:val(f,C.n)};
+        if(l==='TOTAL'){ totalRow=fila; break; }
+        if(fila.neto==null){ if(cNum(f[1])!=null||cNum(f[2])!=null) errores.push(`Falta el neto acreditado de "${fila.tarjeta}" (si el Excel se guardó sin calcular las fórmulas, abrilo en Excel y guardalo de nuevo)`); continue; } // sin cifras = es una nota al pie
+        Object.keys(fila).forEach(k=>{ if(typeof fila[k]==='number') fila[k]=cR2(fila[k]); });
+        tarjetas.push(fila);
+        const ctl=val(f,C.t); if(ctl!=null && Math.abs(ctl)>1) ctrlMal.push(fila.tarjeta);
+      }
+    }
+  }
+  if(!errores.length && !tarjetas.length) errores.push('La hoja "Comisiones por tarjeta" no trae ninguna tarjeta');
+
+  // ── Controles: lo que se guarda tiene que cerrar con el propio informe
+  const suma=f=>cR2(tarjetas.reduce((s,t)=>s+(t[f]||0),0));
+  const netoSum=suma('neto');
+  if(!errores.length){
+    if(totalRow && Math.abs(netoSum-totalRow.neto)>1) errores.push(`Las tarjetas suman ${netoSum} pero la fila Total de la hoja dice ${totalRow.neto}`);
+    if(resumen.neto!=null && Math.abs(netoSum-resumen.neto)>1) errores.push(`La hoja "Comisiones por tarjeta" suma ${netoSum} y la hoja "Ingresos del mes" dice ${resumen.neto}: no coinciden`);
+    if(totalA!=null && Math.abs(netoSum-totalA)>1) avisos.push(`El total de acreditaciones (sección A) es ${totalA}, distinto del neto por tarjeta (${netoSum})`);
+    if(resumen.ventas!=null && Math.abs(suma('ventas')-resumen.ventas)>1) avisos.push('Las ventas por tarjeta no coinciden con el resumen de la hoja 1');
+    if(ctrlMal.length) avisos.push(`La columna Control no da 0 en: ${ctrlMal.join(', ')}`);
+    const sx=cR2(sinExtracto.reduce((s,t)=>s+t.importe,0));
+    if(resumen.sinExtractoTotal!=null && Math.abs(sx-resumen.sinExtractoTotal)>1) avisos.push(`Las tarjetas sin extracto suman ${sx}, pero el resumen dice ${resumen.sinExtractoTotal}`);
+    if(!sinExtracto.length) avisos.push('El informe no trae tarjetas sin extracto (Naranja): ese ingreso no se suma');
+  }
+  if(errores.length) return {conci:null,errores,avisos};
+
+  const T=totalRow||{};
+  return {errores,avisos,conci:{
+    periodo, archivo:String(archivo||'')||null,
+    tarjetas:tarjetas.map(t=>({tarjeta:t.tarjeta,ventas:t.ventas,contracargos:t.contracargos,comision:t.comision,iva:t.iva,retenciones:t.retenciones,neto:t.neto})),
+    sinExtracto,
+    totales:{ventas:T.ventas??suma('ventas'),contracargos:T.contracargos??suma('contracargos'),comisiones:T.comision??suma('comision'),iva:T.iva??suma('iva'),
+      retenciones:T.retenciones??suma('retenciones'),neto:netoSum,enBanco:resumen.enBanco??null,sinBanco:resumen.sinBanco??null},
+    controles:{sigSinExtracto:resumen.sigSinExtracto??null,yaEntraron:resumen.yaEntraron??null,entranSiguiente:resumen.entranSiguiente??null,aRevisar:resumen.aRevisar??null},
+  }};
+}
+
+// Conciliaciones que valen para el período pedido: solo los meses que el período cubre COMPLETOS (la conciliación
+// es mensual, no se puede partir). Con un período parcial lo facturado con tarjeta se muestra como siempre.
+function conciAplicables(lista,desde,hasta){
+  return (lista||[]).filter(c=>desde && hasta && `${c.periodo}-01`>=desde && conciUltimoDia(c.periodo)<=hasta);
+}
+// Lo facturado con tarjeta en el SIG, de los meses conciliados, pasa a "referencia" (no suma): reemplazado por lo que ingresó.
+function conciAplicar(base,lista,desde,hasta){
+  const meses=new Set(conciAplicables(lista,desde,hasta).map(c=>c.periodo));
+  if(!meses.size) return base;
+  return base.map(x=>(x.e==='SIG' && x.k.tipo==='OP' && conciEsTarjeta(x.c.formaPago) && meses.has(String(x.c.fechaCobro).slice(0,7)))
+    ? {...x,k:{tipo:'REF',cat:'Facturado con tarjeta (referencia)',sub:x.k.cat,so:x.k.o,det:null,o:91}} : x);
+}
+// Cada tarjeta conciliada entra al reporte como un ingreso operativo de Salud Integral (neto acreditado, fechado el último día del mes).
+function conciComoIngresos(lista,desde,hasta){
+  const ARS=v=>formatARS(v), out=[];
+  conciAplicables(lista,desde,hasta).forEach(cn=>{
+    const f=conciUltimoDia(cn.periodo), mes=conciNombreMes(cn.periodo);
+    const mk=(nom,sub,so,monto,facturado,concepto,det)=>({
+      c:{empresa:'Salud Integral (SIG)',sucursal:null,origenFactura:'Conciliación de tarjetas',fechaCobro:f,cliente:nom,obraSocial:null,concepto,
+        comprobante:`Conciliación ${cn.periodo}`,formaPago:nom,tipoConcepto:'Conciliación de tarjetas',monto,montoFacturado:facturado,_conci:cn.periodo},
+      e:'SIG',k:{tipo:'OP',cat:CONCI_CAT,sub,so,det,o:50}});
+    cn.tarjetas.forEach((t,i)=>{
+      const nom=conciNombreTarjeta(t.tarjeta);
+      const partes=[`Acreditado en ${mes}: ventas ${ARS(t.ventas)}`,t.contracargos?`contracargos ${ARS(t.contracargos)}`:'',t.comision?`− comisión ${ARS(t.comision)}`:'',t.iva?`− IVA ${ARS(t.iva)}`:'',t.retenciones?`− retenciones ${ARS(t.retenciones)}`:''].filter(Boolean);
+      out.push(mk(nom,nom,i+1,t.neto,t.ventas,partes.join(' '),null));
+    });
+    (cn.sinExtracto||[]).forEach((s,i)=>{
+      const nom=`${s.tarjeta} (sin extracto)`;
+      out.push(mk(s.tarjeta,nom,100+i,s.importe,s.importe,`Cobrado en el SIG${s.facturas?` (${s.facturas} facturas)`:''}, sin extracto para verificar`,null));
+    });
+  });
+  return out;
+}
+// CONCI>>
+
+
+// ── Datos: servidor (disco de Render) + copia en el navegador ──
+// Mismo esquema que las liquidaciones: si el servidor perdió algo, lo que esté en la copia de este navegador se vuelve a subir solo.
+const CONCI_LS='conciTarjetas_v1';
+const conciLeerLocal=()=>{ try{ const o=JSON.parse(localStorage.getItem(CONCI_LS)||'{}'); return (o&&typeof o==='object')?o:{}; }catch(e){ return {}; } };
+const conciGuardarLocal=m=>{ try{ localStorage.setItem(CONCI_LS,JSON.stringify(m)); }catch(e){} };
+const conciMapa=lista=>{ const m={}; lista.forEach(c=>{ m[c.periodo]=c; }); return m; };
+const conciOrdenar=lista=>lista.sort((a,b)=>a.periodo.localeCompare(b.periodo));
+
+async function conciSubir(lista,backend){
+  const resp=await fetch(`${backend}/api/ingest/conciliacion-tarjetas`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conciliaciones:lista})});
+  const txt=await resp.text(); let data;
+  try{ data=JSON.parse(txt); }
+  catch(e){ throw new Error(`el servidor todavía no tiene el módulo de conciliación de tarjetas (HTTP ${resp.status})`); }
+  if(!resp.ok) throw new Error(data.error||`HTTP ${resp.status}`);
+  return data;
+}
+async function consultarConciliaciones(){
+  const backend=document.getElementById('flt-backend').value.trim().replace(/\/$/,'');
+  const local=conciLeerLocal();
+  let remotas=[];
+  try{
+    const data=await fetchConDespertar(`${backend}/api/conciliacion-tarjetas`,null);
+    remotas=Array.isArray(data.conciliaciones)?data.conciliaciones:[];
+    conciBackend='ok';
+  }catch(e){ conciBackend=/HTTP 404/.test(e.message)?'sin-modulo':'error'; }
+  const m={...local, ...conciMapa(remotas)};   // si está en el servidor, manda el servidor
+  conciGuardarLocal(m);
+  conciAll=conciOrdenar(Object.values(m));
+  if(conciBackend==='ok'){
+    const enServidor=new Set(remotas.map(c=>c.periodo));
+    const faltan=conciAll.filter(c=>!enServidor.has(c.periodo));
+    if(faltan.length) conciSubir(faltan,backend).catch(()=>{});
+  }
+  reconstruirIngClas();
+  if(!enLote && ingOk) renderReporte();
+}
+
+// ── Carga del Excel ──
+let _xlsxP=null;
+function cargarSheetJS(){
+  if(window.XLSX) return Promise.resolve(window.XLSX);
+  if(_xlsxP) return _xlsxP;
+  _xlsxP=new Promise((ok,ko)=>{
+    const s=document.createElement('script'); s.src='https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+    s.onload=()=>ok(window.XLSX);
+    s.onerror=()=>{ _xlsxP=null; ko(new Error('no se pudo cargar el lector de Excel (revisá la conexión)')); };
+    document.head.appendChild(s);
+  });
+  return _xlsxP;
+}
+async function conciLeerXLSX(file){
+  const X=await cargarSheetJS();
+  const wb=X.read(new Uint8Array(await file.arrayBuffer()),{type:'array'});
+  const hojas={};
+  wb.SheetNames.forEach(n=>{ hojas[n]=X.utils.sheet_to_json(wb.Sheets[n],{header:1,raw:true,defval:null}); });
+  return parsearConciliacion(hojas,file.name);
+}
+function conciNombres(){
+  const f=[...(document.getElementById('conci-archivo').files||[])];
+  const el=document.getElementById('conci-nombres');
+  el.textContent=!f.length?'Ningún archivo':f.length===1?f[0].name:`${f.length} archivos`;
+  el.title=f.map(x=>x.name).join('\n'); el.classList.toggle('on',f.length>0);
+  document.getElementById('conci-upload-estado').textContent='';
+  const det=document.getElementById('conci-upload-detalle'); det.style.display='none'; det.innerHTML='';
+}
+const conciIngresoMes=cn=>(cn.totales.neto||0)+(cn.sinExtracto||[]).reduce((s,x)=>s+x.importe,0);
+async function procesarConciliacionXLSX(){
+  const input=document.getElementById('conci-archivo');
+  const estado=document.getElementById('conci-upload-estado');
+  const det=document.getElementById('conci-upload-detalle');
+  const backend=document.getElementById('flt-backend').value.trim().replace(/\/$/,'');
+  const files=[...(input.files||[])];
+  if(!files.length){ estado.style.color='var(--neg)'; estado.textContent='Elegí uno o más Excel primero.'; return; }
+  estado.style.color='var(--muted)'; estado.textContent='Leyendo…'; det.style.display='none'; det.innerHTML='';
+  const previas=conciMapa(conciAll), buenas=[], filas=[];
+  for(const f of files){
+    try{
+      const r=await conciLeerXLSX(f);
+      if(r.errores.length){ filas.push({ok:false,txt:`${f.name} — ${r.errores.join(' · ')}`}); continue; }
+      const cn=r.conci;
+      if(buenas.some(x=>x.periodo===cn.periodo)){ filas.push({ok:false,txt:`${f.name} — ${conciNombreMes(cn.periodo)} está repetido en esta carga`}); continue; }
+      buenas.push(cn);
+      const cubre=conciAplicables([cn],ingRango.desde,ingRango.hasta).length>0;
+      filas.push({ok:true,cn,nota:[previas[cn.periodo]?'Ya estaba cargado: se reemplazó':'', ingOk&&!cubre?'Fuera del período que estás viendo (o el período no cubre el mes completo)':'', ...r.avisos].filter(Boolean).join(' · ')});
+    }catch(e){ filas.push({ok:false,txt:`${f.name} — no se pudo leer el Excel (${e.message})`}); }
+  }
+  let cls='err', resumen='No se cargó ninguna conciliación.', hint='';
+  if(buenas.length){
+    conciGuardarLocal({...conciLeerLocal(),...conciMapa(buenas)});
+    conciAll=conciOrdenar(Object.values({...conciMapa(conciAll),...conciMapa(buenas)}));
+    let motivo=null;
+    try{ await conciSubir(buenas,backend); conciBackend='ok'; }catch(e){ motivo=e.message; }
+    const n=buenas.length, fall=filas.filter(f=>!f.ok).length;
+    cls=motivo?'warn':'ok';
+    resumen=motivo?`${n} cargada(s), pero no se pudieron guardar en el servidor (${motivo}). Quedan solo en este navegador.`:`${n} ${n===1?'mes guardado':'meses guardados'} en el servidor`;
+    if(fall) resumen+=` · ${fall} con error`;
+    reconstruirIngClas();
+    if(ingOk) renderReporte(); else hint='<div class="liq-hint">Tocá <b>Consultar</b> para verlo en el reporte.</div>';
+  }
+  filas.sort((a,b)=>(b.ok-a.ok)||(a.ok?a.cn.periodo.localeCompare(b.cn.periodo):0));
+  const ARS=v=>formatARS(v);
+  const filasHTML=filas.map(f=>f.ok
+    ? `<tr><td style="width:30px"><span class="liq-ic ok">✓</span></td>
+        <td><b>${esc(conciNombreMes(f.cn.periodo))}</b>${f.nota?`<div class="liq-nota">${esc(f.nota)}</div>`:''}</td>
+        <td class="num">${ARS(f.cn.totales.ventas)}</td>
+        <td class="num">${ARS(f.cn.totales.neto)}</td>
+        <td class="num">${ARS((f.cn.sinExtracto||[]).reduce((s,x)=>s+x.importe,0))}</td>
+        <td class="num" style="font-weight:700">${ARS(conciIngresoMes(f.cn))}</td></tr>`
+    : `<tr><td style="width:30px"><span class="liq-ic err">✕</span></td><td colspan="5" style="color:var(--neg)">${esc(f.txt)}</td></tr>`).join('');
+  det.innerHTML=`<div class="liq-sum ${cls}">${esc(resumen)}</div>${hint}
+    <table class="liq-tbl"><thead><tr><th></th><th>Mes</th><th class="num">Ventas cobradas</th><th class="num">Neto acreditado</th><th class="num">Sin extracto (Naranja)</th><th class="num">Ingreso por tarjetas</th></tr></thead><tbody>${filasHTML}</tbody></table>`;
+  det.style.display=''; estado.textContent='';
+  input.value=''; const nm=document.getElementById('conci-nombres'); nm.textContent='Ningún archivo'; nm.classList.remove('on');
+}
+
+// ── Avisos y bloque del reporte ──
+// Tarjetas de Salud Integral que siguen saliendo de lo facturado (mes sin conciliación, o período que no cubre el mes entero)
+function conciAvisos(){
+  const porMes={};
+  ingClas.filter(x=>x.e==='SIG' && x.k.tipo==='OP' && !x.c._conci && conciEsTarjeta(x.c.formaPago)).forEach(x=>{
+    const m=String(x.c.fechaCobro).slice(0,7); porMes[m]=(porMes[m]||0)+(x.c.monto||0);
+  });
+  const meses=Object.keys(porMes).sort();
+  if(!meses.length) return '';
+  const lista=meses.map(m=>`${conciNombreMes(m)} (${formatARS(porMes[m])}${conciAll.some(c=>c.periodo===m)?' — la conciliación está cargada, pero el período no cubre el mes completo':''})`).join(', ');
+  return `<div class="aviso">Salud Integral: lo cobrado con tarjeta de ${lista} sale de lo facturado en el SIG, que puede no ser lo que ingresó en ese mes. Cargá la conciliación de tarjetas de esos meses para ver lo que realmente entró.</div>`;
+}
+function renderConciliacion(emp){
+  const cont=document.getElementById('sec-conci');
+  if((emp&&emp!=='SIG') || !ingOk){ cont.innerHTML=''; return; }
+  const {desde,hasta}=ingRango;
+  const aplic=conciAplicables(conciAll,desde,hasta);
+  if(!aplic.length){ cont.innerHTML=''; return; }
+  const cab=banda('op','Salud Integral · Tarjetas: lo que ingresó en el período',`Según los extractos de CABAL, Fiserv y Payway · ${formatFecha(desde)} al ${formatFecha(hasta)}`);
+  const sinMod=conciBackend==='sin-modulo'?`<div class="aviso info">El servidor todavía no tiene el módulo de conciliación de tarjetas: lo que subas queda guardado solo en este navegador.</div>`:
+               conciBackend==='error'?`<div class="aviso info">No se pudo consultar el servidor: se muestra la conciliación guardada en este navegador.</div>`:'';
+  const num=(v,fuerte)=>`<td class="num ${v<0?'neg-txt':''}"${fuerte?' style="font-weight:700"':''}>${formatARS(v)}</td>`;
+  const kRow=(l,v,cls)=>`<div class="kpi-row"><span>${l}</span><b class="${cls||''}">${formatARS(v)}</b></div>`;
+  const bloques=aplic.map(cn=>{
+    const sx=cn.sinExtracto||[], T=f=>cn.tarjetas.reduce((s,t)=>s+(t[f]||0),0);
+    const filas=cn.tarjetas.map(t=>`<tr><td>${esc(conciNombreTarjeta(t.tarjeta))}</td>${num(t.ventas)}${num(t.contracargos)}${num(-t.comision)}${num(-t.iva)}${num(-t.retenciones)}${num(t.neto,true)}</tr>`).join('');
+    const filasSx=sx.map(s=>`<tr><td>${esc(s.tarjeta)} <span class="pill noop">Sin extracto</span><div style="font-size:12px;color:var(--muted)">${s.facturas?`${s.facturas} facturas · `:''}cobrado en el SIG, sin verificar</div></td>${num(s.importe)}<td></td><td></td><td></td><td></td>${num(s.importe,true)}</tr>`).join('');
+    const ingMes=conciIngresoMes(cn);
+    const ref=sumaPor(ingClas.filter(x=>x.e==='SIG' && x.k.tipo==='REF' && String(x.c.fechaCobro).slice(0,7)===cn.periodo),x=>x.c.monto);
+    const k=cn.controles||{};
+    const ctrl=k.sigSinExtracto!=null?`<div class="kpi"><div class="kpi-t">Cobradas en el SIG que no están en los extractos</div>
+        ${kRow('Total',k.sigSinExtracto)}
+        ${k.yaEntraron!=null?kRow('Ya habían entrado el mes anterior',k.yaEntraron):''}
+        ${k.entranSiguiente!=null?kRow('Entran el mes siguiente',k.entranSiguiente):''}
+        ${k.aRevisar!=null?kRow('A revisar',k.aRevisar,k.aRevisar>0?'neg-txt':''):''}
+      </div>`:'';
+    return `<div class="block-title" style="margin-top:20px">${esc(conciNombreMes(cn.periodo))}</div>
+      <div class="table-scroll" style="max-height:none"><table class="cat-tabla" style="border:none"><thead><tr>
+        <th>Tarjeta</th><th class="num">Ventas cobradas</th><th class="num">Contracargos</th><th class="num">Comisión</th><th class="num">IVA de la comisión</th><th class="num">Retenciones</th><th class="num">Ingreso (neto acreditado)</th></tr></thead>
+        <tbody>${filas}
+          <tr class="total-row"><td>Total con extracto</td>${num(T('ventas'))}${num(T('contracargos'))}${num(-T('comision'))}${num(-T('iva'))}${num(-T('retenciones'))}${num(cn.totales.neto)}</tr>
+          ${filasSx}
+          <tr class="total-row"><td>Ingreso por tarjetas · ${esc(conciNombreMes(cn.periodo))}</td><td></td><td></td><td></td><td></td><td></td><td class="num pos-txt" style="font-weight:800">${formatARS(ingMes)}</td></tr>
+        </tbody></table></div>
+      <div class="kpis" style="margin-top:14px"><div class="kpi"><div class="kpi-t">Para comparar</div>
+        ${kRow('Ingresó por tarjetas (neto + sin extracto)',ingMes,'pos-txt')}
+        ${kRow('Facturado con tarjeta en el SIG (referencia, no suma)',ref)}
+        <div class="kpi-row big"><span>Diferencia</span><b class="${signoCls(ingMes-ref)}">${formatARS(ingMes-ref)}</b></div>
+      </div>${ctrl}</div>`;
+  }).join('');
+  cont.innerHTML=cab+sinMod+bloques+
+    `<div class="nota-lim">Ingreso = lo que cada tarjeta acreditó con fecha dentro del mes, ya descontadas la comisión, el IVA de la comisión y las retenciones. "Cobros QR" e "Impuestos Payway" son retenciones sin ventas asociadas. Tarjeta Naranja no tiene extracto: se toma lo cobrado en el SIG y queda marcada como sin verificar. Lo facturado con tarjeta en el SIG de estos meses no suma al reporte: queda solo como referencia.</div>`;
 }
 
 // ══════════════════════════════════════════════════════
@@ -1499,7 +1845,7 @@ function esMovInterno(rubro,concepto){
 
 async function consultarTodo(){
   ingOk=false; egOk=false; comprasOk=false; enLote=true;
-  try{ await Promise.all([consultarEgresos(), consultarIngresos(), consultarCompras(), consultarLiquidaciones()]); }
+  try{ await Promise.all([consultarEgresos(), consultarIngresos(), consultarCompras(), consultarLiquidaciones(), consultarConciliaciones()]); }
   finally{ enLote=false; }
   reconstruirIngClas();
   renderReporte();
@@ -1737,6 +2083,8 @@ function renderReporte(){
     if(falt.length) document.getElementById('aviso').innerHTML+=`<div class="aviso">Neoform: hay prefacturas de ACLISA del ${falt.map(formatFecha).join(', ')} sin liquidación cargada. Subí el PDF de esa liquidación: hasta entonces el ingreso operativo de ACLISA de esa fecha figura en $0.</div>`;
   }
 
+  if(!emp||emp==='SIG') document.getElementById('aviso').innerHTML+=conciAvisos();
+
   // ── Resumen ──
   const kRow=(l,v,cls)=>`<div class="kpi-row"><span>${l}</span><b class="${cls||''}">${formatARS(v)}</b></div>`;
   const kBig=(l,v)=>`<div class="kpi-row big"><span>${l}</span><b class="${signoCls(v)}">${formatARS(v)}</b></div>`;
@@ -1796,6 +2144,7 @@ function renderReporte(){
     </div>`;
 
   renderLiquidaciones(emp);
+  renderConciliacion(emp);
   renderNeoDevengado(emp);
   dibujarGraficos(aIngOp,aEgOp);
   renderDetalle(ing,egr);
@@ -1957,7 +2306,7 @@ function renderFarmaciaPanel(cobros,conv){
 }
 
 const LIM_FILAS=1000;
-const pillTipo=k=>k.tipo==='REF'?`<span class="pill noop" title="Prefactura de ACLISA: solo referencia, no suma">Referencia</span>`:`<span class="pill ${k.tipo==='OP'?'op':'noop'}">${k.tipo==='OP'?'Operativo':'No operativo'}</span>`;
+const pillTipo=k=>k.tipo==='REF'?`<span class="pill noop" title="Solo referencia: no suma al reporte (prefactura de ACLISA, o lo facturado con tarjeta en un mes con conciliación)">Referencia</span>`:`<span class="pill ${k.tipo==='OP'?'op':'noop'}">${k.tipo==='OP'?'Operativo':'No operativo'}</span>`;
 
 function renderDetalle(ing,egr){
   const farmOp=ing.filter(x=>x.k.tipo==='OP' && x.e==='FARMACIA');
@@ -2058,6 +2407,7 @@ function actualizarVisibilidadCargaFarmacia(){
   const emp=document.getElementById('flt-empresa').value;
   document.getElementById('farmacia-upload-section').style.display=(emp===''||emp==='FARMACIA')?'':'none';
   document.getElementById('liq-upload-section').style.display=(emp===''||emp==='NEO')?'':'none';
+  document.getElementById('conci-upload-section').style.display=(emp===''||emp==='SIG')?'':'none';
 }
 // El filtro de empresa no vuelve a pedir datos: reclasifica lo ya traído y rearma todo el reporte.
 document.getElementById('flt-empresa').addEventListener('change',()=>{
