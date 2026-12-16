@@ -1071,7 +1071,8 @@ function parsearConciliacion(hojas,archivo){
     if(ctrlMal.length) avisos.push(`La columna Control no da 0 en: ${ctrlMal.join(', ')}`);
     const sx=cR2(sinExtracto.reduce((s,t)=>s+t.importe,0));
     if(resumen.sinExtractoTotal!=null && Math.abs(sx-resumen.sinExtractoTotal)>1) avisos.push(`Las tarjetas sin extracto suman ${sx}, pero el resumen dice ${resumen.sinExtractoTotal}`);
-    if(!sinExtracto.length) avisos.push('El informe no trae tarjetas sin extracto (Naranja): ese ingreso no se suma');
+    // Naranja puede venir con su propia fila en la hoja 3 (ya está dentro del neto) o como "sin extracto"; solo se avisa si no está de ninguna forma.
+    if(!sinExtracto.length && !tarjetas.some(t=>/NARANJA/.test(cNorm(t.tarjeta)))) avisos.push('El informe no trae Tarjeta Naranja (ni con extracto ni sin extracto): no se suma ningún ingreso de Naranja');
   }
   if(errores.length) return {conci:null,errores,avisos};
 
@@ -1236,7 +1237,7 @@ async function procesarConciliacionXLSX(){
       if(buenas.some(x=>x.periodo===cn.periodo)){ filas.push({ok:false,txt:`${f.name} — ${conciNombreMes(cn.periodo)} está repetido en esta carga`}); continue; }
       buenas.push(cn);
       const cubre=conciAplicables([cn],ingRango.desde,ingRango.hasta).length>0;
-      filas.push({ok:true,cn,nota:[previas[cn.periodo]?'Ya estaba cargado: se reemplazó':'', ingOk&&!cubre?'Fuera del período que estás viendo (o el período no cubre el mes completo)':'', ...r.avisos].filter(Boolean).join(' · ')});
+      filas.push({ok:true,cn,nota:[previas[cn.periodo]?'Este mes ya estaba cargado: se reemplazó por este archivo':'', ingOk&&!cubre?'Fuera del período que estás viendo (o el período no cubre el mes completo)':'', ...r.avisos].filter(Boolean).join(' · ')});
     }catch(e){ filas.push({ok:false,txt:`${f.name} — no se pudo leer el Excel (${e.message})`}); }
   }
   let cls='err', resumen='No se cargó ninguna conciliación.', hint='';
